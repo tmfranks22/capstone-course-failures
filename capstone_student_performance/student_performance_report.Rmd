@@ -1,0 +1,405 @@
+---
+title: "Predicting Student Outcomes in Math and Portuguese Courses"
+subtitle: "Capstone: Choose Your Own Project"
+author: "Teya Franks"
+date: "December 8, 2026"
+output:
+  pdf_document:
+    number_sections: true
+    fig_caption: true
+geometry: margin=1in
+fontsize: 11pt
+header-includes:
+  - \usepackage{float}
+  - \floatplacement{figure}{H}
+---
+
+```{r setup, include=FALSE}
+# Code is run but never shown in the report; the full code is in student_performance.R
+options(knitr.kable.NA = "")   # baseline row has no AUC or precision
+knitr::opts_chunk$set(echo = FALSE, warning = FALSE, message = FALSE,
+                      fig.align = "center", out.width = "95%", fig.pos = "H")
+```
+
+```{r packages, include=FALSE}
+pkgs <- c("tidyverse", "caret", "randomForest", "rpart", "e1071", "pROC", "knitr")
+for (p in pkgs) {
+  if (!require(p, character.only = TRUE)) {
+    install.packages(p, repos = "http://cran.us.r-project.org")
+    library(p, character.only = TRUE)
+  }
+}
+theme_set(theme_minimal(base_size = 10))
+```
+
+```{r load, include=FALSE}
+mat_file <- file.path("data", "student-mat.csv")
+por_file <- file.path("data", "student-por.csv")
+stopifnot(file.exists(mat_file), file.exists(por_file))
+
+math <- read.csv(mat_file, sep = ";", stringsAsFactors = TRUE) %>% mutate(subject = "Math")
+port <- read.csv(por_file, sep = ";", stringsAsFactors = TRUE) %>% mutate(subject = "Portuguese")
+students <- bind_rows(math, port) %>% mutate(subject = factor(subject))
+
+students <- students %>%
+  mutate(result = factor(ifelse(G3 < 10, "Fail", "Pass"), levels = c("Fail", "Pass")))
+
+id_vars <- c("school", "sex", "age", "address", "famsize", "Pstatus", "Medu",
+             "Fedu", "Mjob", "Fjob", "reason", "nursery", "internet")
+students$student <- as.integer(factor(do.call(paste, c(students[id_vars], sep = "|"))))
+
+# Numbers quoted in the text of the exploration section
+rate <- function(x) 100 * mean(x == "Fail")
+r_f0     <- rate(students$result[students$failures == 0])
+fr_by    <- students %>% filter(failures >= 1) %>% group_by(failures) %>%
+  summarise(r = rate(result), .groups = "drop")
+r_hi_no  <- rate(students$result[students$higher == "no"])
+r_hi_yes <- rate(students$result[students$higher == "yes"])
+r_math   <- rate(students$result[students$subject == "Math"])
+r_port   <- rate(students$result[students$subject == "Portuguese"])
+```
+
+# Introduction and Overview
+
+As final grades are only available after a school year ends, there is limited opportunity for intervention among students struggling academically. A model that identified students at risk of failing at an earlier point would give schools a chance to intervene, increasing the odds these students pass their courses. This project builds models that predict whether a secondary-school student will fail a course, defined as a final grade below the pass mark of 10 on the Portuguese 0 to 20 scale. This study also measures how much of the pass/fail outcome can be predicted at various points in the school year. 
+
+This research uses the Student Performance dataset from the UCI Machine Learning Repository (Cortez and Silva, 2008). The data is made up of students at two Portuguese secondary schools, Gabriel Pereira and Mousinho da Silveira, and comes in two files, one for a Math course with 395 students and one for a Portuguese language course with 649 students. 
+
+Each row in the data has 33 variables. These include family and demographic variables such as the school, student sex, age, type of home address, family size, whether their parents live together, the education of their mother and father, parents' job categories, the student's guardian, and their reason for choosing their school. The data also includes school and study variables like travel time, weekly study time, the student's number of past class failures, extra educational support from the school and from the family, extra paid classes in the subject, extracurricular activities, nursery attendance, the student's wish to pursue higher education, internet access at home, and whether the student is in a romantic relationship. Lifestyle and health variables are also included, such as the student's quality of family relationships, free time after school, going out with friends, alcohol consumption on weekdays and on weekends, and current health, as well as the number of school absences. Finally, the file includes three grades ranging from 0-20: the first-period grade G1, the second-period grade G2, and the final period G3. A course indicator was added when the two files were combined.
+
+The two files were combined into one table, and the outcome was derived from G3. After exploring the data, the records were split 80/20 into training and test sets, with whole students assigned to one side or the other because some students appear in both courses. Four models, using methods of logistic regression, k-nearest neighbors, a classification tree and a random forest, were tuned with 10-fold cross validation on the training set. The models were each tuned twice; once excluding the period grades G1 and G2, which reflects a prediction at the start of the period (scenario A), and once including them, which reflects a prediction after two periods (scenario B). A probability cutoff was then selected from the training data, and the models were evaluated a single time on the test set.
+
+# Methods and Analysis
+
+## Data Cleaning and the Outcome
+
+Combining the two files resulted in `r nrow(students)` rows and `r ncol(students) - 2` columns, with `r sum(is.na(students))` missing values. Text columns were read as factors. The integer rating scales, such as parental education and family relations, were left as numbers because their order is relevant.
+
+The outcome is a binary factor, Fail or Pass, with the pass cutoff at a final grade of 10. The table below gives the counts by course.
+
+```{r outcome-table}
+students %>% group_by(subject) %>%
+  summarise(Records = n(), Fails = sum(result == "Fail"),
+            `Fail rate` = round(mean(result == "Fail"), 3)) %>%
+  kable(caption = "Outcome by course")
+```
+
+Failures make up `r round(rate(students$result), 1)`% of all rows, so the groups are imbalanced. A model that predicted Pass for every student would be `r round(100 - rate(students$result), 1)`% accurate and would not identify any students as failing. Accuracy alone is therefore a poor indicator, so the models are compared on AUC, sensitivity, specificity, precision and the F1 score.
+
+Some students appear in both course files, and students' math and Portuguese records are closely related. The data authors report 382 such students and recommend matching them on 13 variables. If one record landed in the training set and the other in the test set, information would leak into the test set. Students were therefore classified based on those 13 variables, and every split and every cross-validation fold was made by student instead of by record. This results in `r n_distinct(students$student)` distinct students for `r nrow(students)` records. 
+
+## Exploring the Data
+
+Math is harder than Portuguese among the students in this dataset. Figure 1 demonstrates that `r round(r_math, 1)`% of Math records are failures, compared to `r round(r_port, 1)`% of Portuguese records. The histograms also show  `r sum(students$G3 == 0)` student records at zero. Those zeros most likely belong to students who left the course or did not receive a grade for some other reason.
+
+```{r fig1, fig.height=3.6, fig.cap="Distribution of final grades by course"}
+ggplot(students, aes(G3, fill = result)) +
+  geom_histogram(binwidth = 1, colour = "white") +
+  geom_vline(xintercept = 9.5, linetype = "dashed") +
+  facet_wrap(~subject, ncol = 1, scales = "free_y") +
+  scale_fill_manual(values = c(Fail = "red", Pass = "blue")) +
+  labs(x = "Final grade G3 (0 to 20)", y = "Number of students", fill = NULL)
+```
+
+Past failures are very influential for failure likelihood. Figure 2 shows a failure rate of about `r round(r_f0)`% for students with no earlier failure and between `r round(min(fr_by$r))`% and `r round(max(fr_by$r))`% for those with one or more. Students who do not plan to enter higher education fail `r round(r_hi_no)`% of the time, compared with `r round(r_hi_yes)`% of those who do. Going out often, drinking more on weekends, studying less and missing 11 or more classes are all related to higher failure rates. Some of these relationships are not linear, which indicates that tree-based methods may be useful alongside logistic regression.
+
+```{r fig2, fig.height=4.6, fig.cap="Failure rate by selected predictors"}
+fail_rate_by <- function(df, var, label) {
+  x  <- df[[var]]
+  lv <- if (is.factor(x)) levels(x) else as.character(sort(unique(x)))
+  df %>% mutate(level = factor(as.character(x), levels = lv)) %>%
+    group_by(level) %>%
+    summarise(fail_rate = mean(result == "Fail"), n = n(), .groups = "drop") %>%
+    mutate(variable = label)
+}
+students_eda <- students %>%
+  mutate(absence_group = cut(absences, c(-1, 0, 2, 5, 10, Inf),
+                             labels = c("0", "1-2", "3-5", "6-10", "11+")))
+fig2_data <- bind_rows(
+  fail_rate_by(students_eda, "failures",      "Past failures"),
+  fail_rate_by(students_eda, "studytime",     "Weekly study time (1-4)"),
+  fail_rate_by(students_eda, "higher",        "Wants higher education"),
+  fail_rate_by(students_eda, "absence_group", "Absences"),
+  fail_rate_by(students_eda, "Medu",          "Mother's education (0-4)"),
+  fail_rate_by(students_eda, "goout",         "Going out (1-5)"),
+  fail_rate_by(students_eda, "Walc",          "Weekend alcohol (1-5)"),
+  fail_rate_by(students_eda, "subject",       "Subject"))
+ggplot(fig2_data, aes(level, fail_rate)) +
+  geom_col(fill = "#2c7fb8") + geom_text(aes(label = n), vjust = -0.3, size = 2.6) +
+  facet_wrap(~variable, scales = "free_x", ncol = 4) +
+  scale_y_continuous(labels = scales::percent, limits = c(0, 0.8)) +
+  labs(x = NULL, y = "Failure rate") + theme(axis.text.x = element_text(size = 7))
+```
+
+Period grades are highly related to students' final grades. The correlation with G3 is `r round(cor(students$G1, students$G3), 2)` for G1 and `r round(cor(students$G2, students$G3), 2)` for G2 (Figure 3). A model that accounts for these grades will predict much better, but only after one or two periods have been graded. For that reason, this analysis was run in two scenarios. Scenario A uses every variable except G1, G2 and G3 and represents a prediction made at the start of the term, the hard and practically useful case. Scenario B adds G1 and G2 and shows how much the grades contribute to the model's predictive ability.
+
+```{r fig3, fig.height=3.2, fig.cap="First- and second-period grades compared to the final grade"}
+students %>%
+  pivot_longer(c(G1, G2), names_to = "period", values_to = "period_grade") %>%
+  ggplot(aes(period_grade, G3, colour = result)) +
+  geom_jitter(width = 0.25, height = 0.25, alpha = 0.5, size = 0.9) +
+  facet_wrap(~period) +
+  scale_colour_manual(values = c(Fail = "red", Pass = "blue")) +
+  labs(x = "Period grade", y = "Final grade G3", colour = NULL)
+```
+
+## Train and Test Split
+
+```{r split}
+set.seed(2024)
+student_tbl <- students %>%
+  group_by(student) %>%
+  summarise(any_fail = any(result == "Fail"), .groups = "drop")
+train_ids <- student_tbl$student[createDataPartition(student_tbl$any_fail, p = 0.8, list = FALSE)]
+
+train_set <- students %>% filter(student %in% train_ids)
+test_set  <- students %>% filter(!student %in% train_ids)
+stopifnot(length(intersect(train_set$student, test_set$student)) == 0)
+```
+
+The records were divided 80/20 by student. The 20% test set has `r nrow(test_set)` records, of which `r sum(test_set$result == "Fail")` are failures. The split was stratified on whether a student has any failing record, which kept the failure rates close (`r round(100 * mean(train_set$result == "Fail"), 1)`% in training and `r round(100 * mean(test_set$result == "Fail"), 1)`% in test). The test set was not used for training, tuning or the choice of cutoff.
+
+## Cross-validation and Tuning
+
+Tuning used 10-fold cross validation on the training set. The folds were grouped by student with the groupKFold function of caret, so that a student's records are never included in both the training and the validation part of a fold. Hyperparameters were chosen by the cross-validated area under the ROC curve (AUC). AUC does not depend on a probability cutoff and is not distorted by class imbalance, which supports tuning when the cutoff is decided separately.
+
+```{r cv-setup}
+set.seed(2024)
+folds <- groupKFold(train_set$student, k = 10)
+
+f1_score <- function(pred, obs) {
+  tp <- sum(pred == "Fail" & obs == "Fail")
+  fp <- sum(pred == "Fail" & obs == "Pass")
+  fn <- sum(pred == "Pass" & obs == "Fail")
+  if (2 * tp + fp + fn == 0) 0 else 2 * tp / (2 * tp + fp + fn)
+}
+summary_fun <- function(data, lev = NULL, model = NULL) {
+  c(twoClassSummary(data, lev, model), F1 = f1_score(data$pred, data$obs))
+}
+ctrl <- trainControl(method = "cv", index = folds, classProbs = TRUE,
+                     summaryFunction = summary_fun, savePredictions = "final")
+```
+
+## Models
+
+Logistic regression is the base model. For this model, columns with close to no variance were dropped and the predictors were standardized. The second model, K-nearest neighbors, assumes nothing about the shape of the relationship. Its predictors were standardized, and k was tuned over 12 values from 5 to 215. Third, a classification tree from the rpart package was built that accounts for interactions and yields readable rules, and its complexity parameter cp was tuned over 10 values. Finally, a random forest model was created that averages 500 decorrelated trees to reduce variance. Its mtry parameter, the number of variables tried at each split, was tuned over 7 values from 2 to 24.
+
+```{r fit-models}
+fit_models <- function(train_data, drop_cols) {
+  dat <- train_data %>% select(-all_of(c("G3", "student", drop_cols)))
+  fits <- list()
+  set.seed(1)
+  fits$glm <- suppressWarnings(train(result ~ ., data = dat, method = "glm",
+                                     preProcess = c("nzv", "center", "scale"),
+                                     trControl = ctrl, metric = "ROC"))
+  set.seed(1)
+  fits$knn <- train(result ~ ., data = dat, method = "knn",
+                    preProcess = c("nzv", "center", "scale"),
+                    tuneGrid = data.frame(k = c(5, 15, 25, 35, 45, 65, 85, 105, 125, 155, 185, 215)),
+                    trControl = ctrl, metric = "ROC")
+  set.seed(1)
+  fits$rpart <- train(result ~ ., data = dat, method = "rpart",
+                      tuneGrid = data.frame(cp = c(0, 0.0025, 0.005, 0.0075, 0.01,
+                                                   0.015, 0.02, 0.03, 0.05, 0.1)),
+                      trControl = ctrl, metric = "ROC")
+  set.seed(1)
+  fits$rf <- train(result ~ ., data = dat, method = "rf", ntree = 500, importance = TRUE,
+                   tuneGrid = data.frame(mtry = c(2, 4, 6, 8, 12, 16, 24)),
+                   trControl = ctrl, metric = "ROC")
+  fits
+}
+```
+
+## Choosing the Decision Cutoff
+
+In choosing a decision cutoff, the default of 0.5 is not a good fit when only about one student in five fails, because the models rarely reach 50% and therefore miss most failing students. For this model, which is meant to serve as an early prediction of passage odds, a false positive is worse than a false negative, which supports the need for a lower cutoff. For each model, the cutoff was set to the value that maximizes F1 on the out-of-fold predictions for the training set. That fixed value was then applied to the test set.
+
+```{r helpers}
+perf <- function(prob, obs, cutoff) {
+  pred <- factor(ifelse(prob >= cutoff, "Fail", "Pass"), levels = c("Fail", "Pass"))
+  tp <- sum(pred == "Fail" & obs == "Fail"); fp <- sum(pred == "Fail" & obs == "Pass")
+  fn <- sum(pred == "Pass" & obs == "Fail"); tn <- sum(pred == "Pass" & obs == "Pass")
+  data.frame(Accuracy    = (tp + tn) / length(obs),
+             Sensitivity = tp / (tp + fn),
+             Specificity = tn / (tn + fp),
+             Precision   = ifelse(tp + fp == 0, NA, tp / (tp + fp)),
+             F1          = f1_score(pred, obs),
+             BalancedAcc = (tp / (tp + fn) + tn / (tn + fp)) / 2)
+}
+best_cutoff <- function(prob, obs, grid = seq(0.05, 0.95, by = 0.01)) {
+  f1s <- sapply(grid, function(t) f1_score(ifelse(prob >= t, "Fail", "Pass"), obs))
+  grid[which.max(f1s)]
+}
+boot_f1_ci <- function(prob, obs, cutoff, B = 1000) {
+  set.seed(99)
+  f <- replicate(B, { i <- sample(length(obs), replace = TRUE)
+                      f1_score(ifelse(prob[i] >= cutoff, "Fail", "Pass"), obs[i]) })
+  quantile(f, c(0.025, 0.975))
+}
+
+run_scenario <- function(drop_cols, label) {
+  fits <- fit_models(train_set, drop_cols)
+  oof <- sapply(fits, function(f) f$pred$Fail[order(f$pred$rowIndex)])
+  test_prob <- sapply(fits, function(f) predict(f, test_set, type = "prob")[, "Fail"])
+
+  res <- lapply(colnames(test_prob), function(m) {
+    cut <- best_cutoff(oof[, m], train_set$result)
+    auc <- as.numeric(auc(roc(test_set$result, test_prob[, m],
+                              levels = c("Pass", "Fail"), quiet = TRUE)))
+    ci  <- boot_f1_ci(test_prob[, m], test_set$result, cut)
+    cbind(data.frame(Scenario = label, Model = m, CV_AUC = NA, TestAUC = auc, Cutoff = cut),
+          perf(test_prob[, m], test_set$result, cut),
+          data.frame(F1_at_0.5 = perf(test_prob[, m], test_set$result, 0.5)$F1,
+                     F1_lo = ci[1], F1_hi = ci[2]))
+  }) %>% bind_rows()
+  res$CV_AUC <- unname(sapply(fits[res$Model], function(f) max(f$results$ROC)))
+
+  base <- cbind(data.frame(Scenario = label, Model = "baseline (all Pass)", CV_AUC = NA,
+                           TestAUC = 0.5, Cutoff = NA),
+                perf(rep(0, nrow(test_set)), test_set$result, 0.5),
+                data.frame(F1_at_0.5 = 0, F1_lo = 0, F1_hi = 0))
+  list(fits = fits, oof = oof, test_prob = test_prob, results = bind_rows(base, res))
+}
+```
+
+# Results
+
+```{r run-A}
+scen_A <- run_scenario(c("G1", "G2"), "A: Early warning (no G1/G2)")
+```
+
+```{r run-B}
+scen_B <- run_scenario(character(0), "B: Mid-term (with G1/G2)")
+```
+
+```{r combine}
+results <- bind_rows(scen_A$results, scen_B$results)
+rownames(results) <- NULL
+
+# g("A", "rf", "F1") returns one number from the results table for use in the text
+g  <- function(scn, model, col) results[[col]][startsWith(results$Scenario, scn) & results$Model == model]
+f2 <- function(x) sprintf("%.2f", x)
+```
+
+## Tuning
+
+The random forest was almost indifferent to mtry, with an AUC curve that stays nearly flat across the grid (Figure 4). The single tree needed to be pruned in scenario A, where a full tree overfit and a heavily pruned one dropped to an AUC of 0.5. The kNN model preferred many neighbors, and in scenario B it chose the largest k on the grid (215). Table 2 lists the values selected in each scenario.
+
+```{r tuning-table}
+tuned <- bind_rows(lapply(list(A = scen_A, B = scen_B), function(s)
+  data.frame(Model = c("kNN: k", "Tree: cp", "Random forest: mtry"),
+             Selected = as.character(c(s$fits$knn$bestTune$k, s$fits$rpart$bestTune$cp,
+                                       s$fits$rf$bestTune$mtry)))), .id = "Scenario") %>%
+  pivot_wider(names_from = Scenario, values_from = Selected, names_prefix = "Scenario ")
+kable(tuned, caption = "Hyperparameters selected by 10-fold cross-validated AUC")
+```
+
+```{r fig4, fig.height=3.1, fig.cap="Cross-validated AUC along each tuning grid"}
+tune_df <- bind_rows(lapply(list(A = scen_A, B = scen_B), function(s)
+  bind_rows(
+    s$fits$knn$results   %>% transmute(Model = "kNN",           Parameter = k,  AUC = ROC),
+    s$fits$rpart$results %>% transmute(Model = "Tree (rpart)",  Parameter = cp, AUC = ROC),
+    s$fits$rf$results    %>% transmute(Model = "Random forest", Parameter = mtry, AUC = ROC))),
+  .id = "Scenario")
+ggplot(tune_df, aes(Parameter, AUC, colour = Scenario)) +
+  geom_line() + geom_point() + facet_wrap(~Model, scales = "free_x") +
+  labs(x = "Tuning parameter (k, cp or mtry)", y = "10-fold CV AUC") +
+  theme(panel.spacing.x = unit(1.2, "lines"))
+```
+
+## Performance on the Test Set
+
+Tables 3 and 4 give the test-set results, including model sensitivity, specificity, and precision. The F1 interval is a 95% confidence interval over the test records, and CV AUC is the 10-fold cross-validated AUC at the selected hyperparameters.
+
+```{r results-tables, results="asis"}
+show_tab <- function(scn, cap) {
+  results %>% filter(startsWith(Scenario, scn)) %>%
+    transmute(Model = sub(" (all Pass)", "", Model, fixed = TRUE),
+              `CV AUC` = round(CV_AUC, 3), `Test AUC` = round(TestAUC, 3),
+              Cutoff = Cutoff, Acc. = round(Accuracy, 3),
+              Sens. = round(Sensitivity, 3), Spec. = round(Specificity, 3),
+              Prec. = round(Precision, 3), F1 = round(F1, 3),
+              `F1 95% CI` = sprintf("%.2f-%.2f", unname(F1_lo), unname(F1_hi))) %>%
+    kable(booktabs = TRUE, linesep = "", row.names = FALSE, caption = cap)
+}
+cat("\\small\n\n")
+print(show_tab("A", "Test-set results, scenario A (early warning, no G1 or G2)"))
+cat("\n\n")
+print(show_tab("B", "Test-set results, scenario B (mid-term, with G1 and G2)"))
+cat("\n\n\\normalsize\n")
+```
+
+```{r fig5, fig.height=3.5, fig.cap="ROC curves on the test set"}
+roc_df <- function(s, label) {
+  bind_rows(lapply(colnames(s$test_prob), function(m) {
+    r <- roc(test_set$result, s$test_prob[, m], levels = c("Pass", "Fail"), quiet = TRUE)
+    data.frame(Scenario = label, Model = m, FPR = 1 - r$specificities, TPR = r$sensitivities) %>%
+      arrange(FPR, TPR)
+  }))
+}
+ggplot(bind_rows(roc_df(scen_A, "A: Early warning (no G1/G2)"),
+                 roc_df(scen_B, "B: Mid-term (with G1/G2)")),
+       aes(FPR, TPR, colour = Model)) +
+  geom_line() + geom_abline(linetype = "dashed", colour = "grey50") +
+  facet_wrap(~Scenario) +
+  labs(x = "False positive rate (1 - specificity)", y = "True positive rate (sensitivity)")
+```
+
+```{r conf}
+cm_tab <- function(s, nm) {
+  cut  <- s$results$Cutoff[s$results$Model == "rf"]
+  pred <- factor(ifelse(s$test_prob[, "rf"] >= cut, "Fail", "Pass"), levels = c("Fail", "Pass"))
+  t <- table(Predicted = pred, Actual = test_set$result)
+  data.frame(Scenario = nm, Predicted = rownames(t), Fail = t[, "Fail"], Pass = t[, "Pass"])
+}
+kable(bind_rows(cm_tab(scen_A, "A"), cm_tab(scen_B, "B")), row.names = FALSE,
+      caption = "Random forest confusion matrices on the test set (columns show the actual outcome)")
+```
+
+```{r fig6, fig.height=3.6, fig.cap="Random forest variable importance"}
+imp_df <- function(s, label) {
+  imp <- varImp(s$fits$rf, scale = TRUE)$importance
+  data.frame(Scenario = label, Variable = rownames(imp), Importance = imp[, 1]) %>%
+    arrange(desc(Importance)) %>% slice_head(n = 12)
+}
+bind_rows(imp_df(scen_A, "A: Early warning (no G1/G2)"),
+          imp_df(scen_B, "B: Mid-term (with G1/G2)")) %>%
+  mutate(Key = paste(Scenario, Variable, sep = "___")) %>%
+  ggplot(aes(reorder(Key, Importance), Importance)) +
+  geom_col(fill = "#2c7fb8") + coord_flip() +
+  scale_x_discrete(labels = function(x) sub("^.*___", "", x)) +
+  facet_wrap(~Scenario, scales = "free_y") +
+  labs(x = NULL, y = "Scaled permutation importance")
+```
+
+## Discussion
+
+Without the period grades, the random forest resulted in the most useful predictions. A model that predicts Pass for everyone is `r round(100 * g("A", "baseline (all Pass)", "Accuracy"), 1)`% accurate, but does not catch any students who actually failed, so its F1 is zero. The forest reached a test AUC of `r f2(g("A", "rf", "TestAUC"))` and an F1 of `r f2(g("A", "rf", "F1"))`. At its cutoff of `r g("A", "rf", "Cutoff")` it detects `r round(100 * g("A", "rf", "Sensitivity"))`% of the failing students, and `r round(100 * g("A", "rf", "Precision"))`% of the students it flags really fail, about `r round(g("A", "rf", "Precision") / mean(test_set$result == "Fail"), 1)` times the base rate of `r round(100 * mean(test_set$result == "Fail"))`%. Logistic regression (AUC `r f2(g("A", "glm", "TestAUC"))`) and kNN (AUC `r f2(g("A", "knn", "TestAUC"))`) performed worse than the forest, and the single tree was the weakest with an AUC of `r f2(g("A", "rpart", "TestAUC"))`. The confidence intervals for F1 overlap heavily, and the test set holds only `r sum(test_set$result == "Fail")` failures, so the order of the forest, logistic regression and kNN are not conclusive. 
+
+The cross-validated AUC of the forest in scenario A (`r f2(g("A", "rf", "CV_AUC"))`) is lower than its test AUC (`r f2(g("A", "rf", "TestAUC"))`). Because the test set is relatively small, a gap of that size could be due to random variation, and the cross-validated figure is the more cautious estimate of how the model would do on new students.
+
+The choice of cutoff made a large difference. With the default of 0.5, the forest in scenario A would have scored an F1 of only `r f2(g("A", "rf", "F1_at_0.5"))`, compared to `r f2(g("A", "rf", "F1"))` with the cutoff taken from cross validation. 
+
+Adding the period grades changes the results completely. The forest's test AUC rose from `r f2(g("A", "rf", "TestAUC"))` to `r f2(g("B", "rf", "TestAUC"))` and its F1 from `r f2(g("A", "rf", "F1"))` to `r f2(g("B", "rf", "F1"))`, with a sensitivity of `r round(100 * g("B", "rf", "Sensitivity"))`% and a precision of `r round(100 * g("B", "rf", "Precision"))`%. Logistic regression (F1 `r f2(g("B", "glm", "F1"))`) and the tree (F1 `r f2(g("B", "rpart", "F1"))`) fall inside the confidence interval of the forest, so once a stronger predictor is used, the logistic regression does almost as well as the flexible methods. The kNN model is the weakest after adding the period grades, with an F1 of `r f2(g("B", "knn", "F1"))`. A possible reason for this is that distances get diluted by the many weak predictors after including the two highly predictive grades..
+
+Beyond failures, the subject, a student's plan to enter higher education, and absences are the most influential variables in scenario A, which aligns with the variable exploration (Figure 6). In scenario B, the grades G1 and G2 are especially powerful, while the background variables matter much less in comparison. A failing mid-term grade mostly indicates that the final grade will also be low, so scenario B is useful for monitoring students but does not add much new information. In scenario A, the background variables must predict course failure on their own, allowing the models to learn important information as a first indicator of where academic interventions may be useful.
+
+# Conclusion
+
+This project predicted course failure for `r nrow(students)` student-course records from `r n_distinct(students$student)` students at two Portuguese schools. Splitting and cross validation were done by student, so a student's two classes never ended up on both sides of the training and test split. Logistic regression, k-nearest neighbors, a classification tree and a random forest were tuned by cross-validated AUC, and the decision cutoff came from out-of-fold predictions. The random forest performed best in both scenarios. With the period grades available it reached a test AUC of `r f2(g("B", "rf", "TestAUC"))` and an F1 of `r f2(g("B", "rf", "F1"))`. Without them the AUC decreased to `r f2(g("A", "rf", "TestAUC"))` and the F1 to `r f2(g("A", "rf", "F1"))`, a moderate result that still catches most failing students and roughly doubles the accuracy of picking students at random.
+
+A school could use the first model before any grades exist to decide which students to approach about interventions, and then rerun the second model after the first two periods to return a more precise list. Because the cutoff can be moved, staff can consider the detriment of false positives compared to that of false negatives according to how many students they can actually support.
+
+Several limitations of this study should be considered. The data only includes two schools in one region and one school year, so the models may not carry over to other schools or years. The test set is small, with `r nrow(test_set)` records and `r sum(test_set$result == "Fail")` failures, which makes the performance estimates noisy and leaves the differences among the better models inconclusive. Students were matched across the two classes only approximately, through 13 variables. Scenario B relies on grades that are highly related and similar to the outcome variable final grade, so scenario A is the more meaningful test, and its performance is moderate. The models also use personal attributes such as sex, age, parental education and alcohol use. Labeling individual students using these variables raises equity and privacy concerns, so a prediction should lead to an offer of support and never to a penalty, and the model should be audited for bias before any decisions are made based on it's results.
+
+There are several opportunities for future work with this data. Predicting the numeric final grade, and not only failure, would use more of the information in the data and might allow schools to implement a tiered, more targeted intervention strategy. Repeated or nested cross validation would give more reliable estimates at such a small sample size. In future studies, the cutoff could be set with explicit costs for a false positive and for a false negative, the predicted probabilities could be calibrated, and performance could be compared at more granular levels, such as across sex, school and subject.
+
+# References
+
+Cortez, P., and Silva, A. (2008). Using data mining to predict secondary school student performance. In A. Brito and J. Teixeira (Eds.), Proceedings of the 5th Future Business Technology Conference (FUBUTEC 2008), pp. 5 to 12. EUROSIS.
+
+Cortez, P. (2014). Student Performance [Data set]. UCI Machine Learning Repository. https://doi.org/10.24432/C5TG7T (https://archive.ics.uci.edu/dataset/320/student+performance)
+
+# AI Use Disclaimer
+
+During the preparation of this report, the author used Claude (Anthropic, 2026) to assist with debugging code for data visualization creation, and to improve occasional language clarity and readability. After using this tool, the author thoroughly reviewed, edited, and verified all code, figures, and text.

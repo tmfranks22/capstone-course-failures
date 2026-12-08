@@ -1,0 +1,7 @@
+"Scenario","Model","Selected"
+"A","knn (k)",65
+"A","rpart (cp)",0.0075
+"A","rf (mtry)",8
+"B","knn (k)",215
+"B","rpart (cp)",0
+"B","rf (mtry)",6
